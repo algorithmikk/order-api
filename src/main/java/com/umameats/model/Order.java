@@ -81,6 +81,8 @@ public class Order {
     private Long qualityConfirmedAt;
     private String proofOfDeliveryUrl;
     private String deliveryPin;
+    /** External courier (Uber Direct / DoorDash Drive). Null when an UmaMeats driver runs the trip. */
+    private CourierJob courierJob;
     private Long deliveredAt;
     /** Last published absolute arrival clock (epoch ms) from the ETA engine. */
     private Long lastArrivesAtMs;

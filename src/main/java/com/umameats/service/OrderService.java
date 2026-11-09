@@ -13,8 +13,11 @@ import org.springframework.web.server.ResponseStatusException;
 
 import com.umameats.client.EventApiClient;
 import com.umameats.client.PaymentApiClient;
+import com.umameats.fulfillment.CourierDispatch;
+import com.umameats.fulfillment.CourierUpdate;
 import com.umameats.kafka.OrderEventProducer;
 
+import com.umameats.model.CourierJob;
 import com.umameats.model.DeliveryAddress;
 import com.umameats.model.DeliveryEvent;
 import com.umameats.model.DeliveryPinAttributeConverter;
@@ -47,6 +50,7 @@ public class OrderService {
     private final PricingService pricingService;
     private final TaxService taxService;
     private final TasteProfileService tasteProfileService;
+    private final CourierDispatch courierDispatch;
 
     /** Customer review window before shopping is auto-approved. */
     private static final long SHOPPING_APPROVAL_AUTO_APPROVE_MS = 10 * 60 * 1000L;
@@ -60,7 +64,8 @@ public class OrderService {
                         GeocodingService geocodingService,
                         PricingService pricingService,
                         TaxService taxService,
-                        TasteProfileService tasteProfileService) {
+                        TasteProfileService tasteProfileService,
+                        CourierDispatch courierDispatch) {
         this.orderRepository = orderRepository;
         this.paymentApiClient = paymentApiClient;
         this.eventApiClient = eventApiClient;
@@ -69,6 +74,7 @@ public class OrderService {
         this.pricingService = pricingService;
         this.taxService = taxService;
         this.tasteProfileService = tasteProfileService;
+        this.courierDispatch = courierDispatch;
     }
 
     public Order createOrder(Order order) {
@@ -482,6 +488,178 @@ public class OrderService {
             if ("false".equalsIgnoreCase(s)) return false;
         }
         return null;
+    }
+
+    /**
+     * Ready kitchen bag. External courier only when the flag is on and the
+     * provider accepts the trip. Otherwise the existing marketplace event.
+     */
+    private void openForCourierOrMarketplace(Order order) {
+        if (!courierDispatch.eligible(order)) {
+            createAndSendDeliveryEvent(order);
+            return;
+        }
+        CourierDispatch.DispatchOutcome outcome = courierDispatch.dispatch(order, pickupFor(order));
+        if (!outcome.external()) {
+            createAndSendDeliveryEvent(order);
+            return;
+        }
+        CourierJob job = outcome.job();
+        order.setCourierJob(job);
+        order.setDeliveryStatus("COURIER_REQUESTED");
+        order.setDriverId(null);
+        order.setAssignedDriverId(null);
+        order.setAssignedDriverName(job.getCourierName());
+        order.setAssignedDriverPhone(job.getCourierPhone());
+        orderRepository.save(order);
+        log.info("Dispatched order {} to {}", order.getOrderId(), job.getProvider());
+    }
+
+    private CourierDispatch.StorePickup pickupFor(Order order) {
+        Map<String, Object> store = fetchStoreInfo(order.getStoreId());
+        if (store != null) {
+            if (order.getStoreName() == null) {
+                order.setStoreName(stringValue(store.get("name")));
+            }
+            if (order.getStorePhone() == null) {
+                order.setStorePhone(stringValue(store.get("phoneNumber")));
+            }
+            if (order.getPickupAddress() == null) {
+                order.setPickupAddress(formatStoreAddress(store));
+            }
+            if (order.getRestaurantLat() == null && store.get("latitude") instanceof Number lat) {
+                order.setRestaurantLat(lat.doubleValue());
+            }
+            if (order.getRestaurantLng() == null && store.get("longitude") instanceof Number lng) {
+                order.setRestaurantLng(lng.doubleValue());
+            }
+        }
+        return new CourierDispatch.StorePickup(
+                order.getStoreName(),
+                order.getStorePhone(),
+                store == null ? order.getPickupAddress() : stringValue(store.get("address")),
+                store == null ? null : stringValue(store.get("city")),
+                store == null ? null : stringValue(store.get("state")),
+                store == null ? null : stringValue(store.get("zipCode")),
+                "CA",
+                order.getRestaurantLat(),
+                order.getRestaurantLng()
+        );
+    }
+
+    /**
+     * Uber or DoorDash status onto the order. Does not set {@code driverId},
+     * so Stripe Connect still pays only an UmaMeats driver.
+     */
+    public void applyCourierUpdate(CourierUpdate update) {
+        if (update == null || update.externalOrderId() == null) {
+            return;
+        }
+        Order order = orderRepository.findById(update.externalOrderId(), null).orElse(null);
+        if (order == null) {
+            log.info("Courier webhook for unknown order {}", update.externalOrderId());
+            return;
+        }
+        if (order.getDriverId() != null && !order.getDriverId().isBlank()) {
+            return;
+        }
+        CourierJob job = order.getCourierJob() == null ? new CourierJob() : order.getCourierJob();
+        if (update.eventId() != null && update.eventId().equals(job.getLastEventId())) {
+            return;
+        }
+        if (job.getProviderDeliveryId() != null
+                && update.providerDeliveryId() != null
+                && !job.getProviderDeliveryId().equals(update.providerDeliveryId())) {
+            return;
+        }
+        job.setLastEventId(update.eventId());
+        if (update.provider() != null) {
+            job.setProvider(update.provider().name());
+        }
+        if (update.sharedStatus() != null) {
+            job.setState(update.sharedStatus());
+        }
+        if (update.providerDeliveryId() != null) {
+            job.setProviderDeliveryId(update.providerDeliveryId());
+        }
+        if (update.courierName() != null) {
+            job.setCourierName(update.courierName());
+            order.setAssignedDriverName(update.courierName());
+        }
+        if (update.courierPhone() != null) {
+            job.setCourierPhone(update.courierPhone());
+            order.setAssignedDriverPhone(update.courierPhone());
+        }
+        if (update.trackingUrl() != null) {
+            job.setTrackingUrl(update.trackingUrl());
+        }
+        if (update.lat() != null) {
+            job.setLat(update.lat());
+        }
+        if (update.lng() != null) {
+            job.setLng(update.lng());
+        }
+        if (update.feeCents() != null) {
+            job.setProviderFeeCents(update.feeCents());
+        }
+        order.setCourierJob(job);
+        order.setDriverId(null);
+
+        if (update.terminalFailure()) {
+            CourierJob failedOver = courierDispatch.failover(order, pickupFor(order)).orElse(null);
+            if (failedOver != null) {
+                order.setCourierJob(failedOver);
+                order.setDeliveryStatus("COURIER_REQUESTED");
+                order.setAssignedDriverName(failedOver.getCourierName());
+                order.setAssignedDriverPhone(failedOver.getCourierPhone());
+                orderRepository.save(order);
+                log.info("Courier failover for order {} to {}", order.getOrderId(), failedOver.getProvider());
+                return;
+            }
+            order.setDeliveryStatus("COURIER_FAILED");
+            job.setState("FAILED");
+            orderRepository.save(order);
+            log.info("Courier failed for order {}. Kitchen still has the ticket.", order.getOrderId());
+            return;
+        }
+
+        OrderStatus next = update.orderStatus();
+        if (next == null || next == order.getStatus()) {
+            orderRepository.save(order);
+            return;
+        }
+        OrderStatus previous = order.getStatus();
+        order.setStatus(next);
+        if (next == OrderStatus.DELIVERED) {
+            order.setDeliveredAt(System.currentTimeMillis());
+            order.setDeliveryStatus("DELIVERED");
+        }
+        Order saved = orderRepository.save(order);
+        orderEventProducer.publishOrderStatusChange(saved.getOrderId(), next.toString(), saved);
+        if (saved.getCustomerId() != null) {
+            orderEventProducer.publishCustomerNotification(
+                    saved.getCustomerId(),
+                    saved.getOrderId(),
+                    Map.of(
+                            "eventType", "ORDER_STATUS_UPDATED",
+                            "orderId", saved.getOrderId(),
+                            "customerId", saved.getCustomerId(),
+                            "oldStatus", previous == null ? "" : previous.toString(),
+                            "newStatus", next.toString(),
+                            "timestamp", System.currentTimeMillis()
+                    ));
+        }
+        if (next == OrderStatus.DELIVERED && saved.getCustomerId() != null) {
+            tasteProfileService.rebuildAsync(saved.getCustomerId());
+        }
+    }
+
+    private static String stringValue(Object value) {
+        if (value == null) {
+            return null;
+        }
+        String text = String.valueOf(value);
+        return text.isBlank() ? null : text;
     }
 
     /**
@@ -909,7 +1087,7 @@ public class OrderService {
         // If status changed to READY_FOR_PICKUP, create and send delivery event
         if (newStatus == OrderStatus.READY_FOR_PICKUP && oldStatus != OrderStatus.READY_FOR_PICKUP) {
             log.info("Order {} is ready for pickup, creating delivery event", orderId);
-            createAndSendDeliveryEvent(updatedOrder);
+            openForCourierOrMarketplace(updatedOrder);
         }
 
         return updatedOrder;
@@ -1077,7 +1255,7 @@ public class OrderService {
                 }
 
                 if (finalNew == OrderStatus.READY_FOR_PICKUP && finalOld != OrderStatus.READY_FOR_PICKUP) {
-                    createAndSendDeliveryEvent(finalOrder);
+                    openForCourierOrMarketplace(finalOrder);
                 }
 
                 if (FulfillmentMode.isImmediateDispatch(finalOrder.getFulfillmentMode())
